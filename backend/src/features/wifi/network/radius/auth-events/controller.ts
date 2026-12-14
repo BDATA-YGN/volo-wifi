@@ -115,8 +115,9 @@ function orgCredentialMatchSql(orgId: string): Prisma.Sql {
 }
 
 /**
- * Enrich FreeRADIUS post-auth rows with site / NAS / client MAC from
- * credential → station, captive portal session, and radius accounting session.
+ * Enrich one page of FreeRADIUS post-auth rows with site / NAS / client MAC.
+ * Never attach this to a COUNT. Each lateral runs per auth row, and a count
+ * over radpostauth (millions of rows) will pin every CPU on the database.
  */
 function eventJoinSql(orgId: string): Prisma.Sql {
   return Prisma.sql`
@@ -231,28 +232,145 @@ function stationAllowSql(
   return Prisma.sql`COALESCE(cred.station_id, sess.station_id) IN (${Prisma.join(allowedStationIds)})`;
 }
 
-function buildFilterSql(
+/** Abort a runaway auth-events statement instead of pinning the database. */
+const AUTH_EVENT_STATEMENT_TIMEOUT_MS = '15000';
+
+type StationScope = { deny: true } | { deny: false; stationIds: string[] | null };
+
+function resolveStationScope(
+  allowedStationIds: string[] | null,
+  requestedStationId = ''
+): StationScope {
+  if (requestedStationId) {
+    if (allowedStationIds && !allowedStationIds.includes(requestedStationId)) {
+      return { deny: true };
+    }
+    return { deny: false, stationIds: [requestedStationId] };
+  }
+  if (!allowedStationIds) return { deny: false, stationIds: null };
+  if (allowedStationIds.length === 0) return { deny: true };
+  return { deny: false, stationIds: allowedStationIds };
+}
+
+/**
+ * Station scope without a per-row lateral. Credential station and accounting
+ * station are both matched with one semi-join each.
+ */
+function stationSemiJoinSql(orgId: string, stationIds: string[]): Prisma.Sql {
+  const ids = Prisma.join(stationIds);
+  return Prisma.sql`(
+    r.username IN (
+      SELECT c.username
+      FROM wf_credential c
+      WHERE c.org_id = ${orgId}
+        AND c.deleted_at IS NULL
+        AND c.station_id IN (${ids})
+        AND c.username IS NOT NULL
+        AND btrim(c.username) <> ''
+    )
+    OR r.username IN (
+      SELECT c.token
+      FROM wf_credential c
+      WHERE c.org_id = ${orgId}
+        AND c.deleted_at IS NULL
+        AND c.station_id IN (${ids})
+        AND c.token IS NOT NULL
+        AND btrim(c.token) <> ''
+    )
+    OR r.username IN (
+      SELECT rs.user_name
+      FROM wf_radius_session rs
+      WHERE rs.org_id = ${orgId}
+        AND rs.station_id IN (${ids})
+        AND rs.user_name IS NOT NULL
+        AND btrim(rs.user_name) <> ''
+    )
+  )`;
+}
+
+/** Search auth columns, plus station / MAC / NAS via one semi-join per table. */
+function searchSemiJoinSql(orgId: string, search: string): Prisma.Sql {
+  const like = `%${search}%`;
+  return Prisma.sql`(
+    r.username ILIKE ${like}
+    OR r.callingstationid ILIKE ${like}
+    OR r.calledstationid ILIKE ${like}
+    OR r.reply ILIKE ${like}
+    OR r.class ILIKE ${like}
+    OR r.username IN (
+      SELECT c.username
+      FROM wf_credential c
+      JOIN wf_station s ON s.id = c.station_id AND s.deleted_at IS NULL
+      WHERE c.org_id = ${orgId}
+        AND c.deleted_at IS NULL
+        AND c.username IS NOT NULL
+        AND (
+          s.code ILIKE ${like}
+          OR s.name ILIKE ${like}
+          OR s."nasIdentifier" ILIKE ${like}
+        )
+    )
+    OR r.username IN (
+      SELECT c.token
+      FROM wf_credential c
+      JOIN wf_station s ON s.id = c.station_id AND s.deleted_at IS NULL
+      WHERE c.org_id = ${orgId}
+        AND c.deleted_at IS NULL
+        AND c.token IS NOT NULL
+        AND (
+          s.code ILIKE ${like}
+          OR s.name ILIKE ${like}
+          OR s."nasIdentifier" ILIKE ${like}
+        )
+    )
+    OR r.username IN (
+      SELECT rs.user_name
+      FROM wf_radius_session rs
+      LEFT JOIN wf_station s ON s.id = rs.station_id AND s.deleted_at IS NULL
+      WHERE rs.org_id = ${orgId}
+        AND rs.user_name IS NOT NULL
+        AND (
+          rs."callingStationId" ILIKE ${like}
+          OR rs.nas_identifier ILIKE ${like}
+          OR s.code ILIKE ${like}
+          OR s.name ILIKE ${like}
+          OR s."nasIdentifier" ILIKE ${like}
+        )
+    )
+    OR r.username IN (
+      SELECT cps.username
+      FROM wf_captive_portal_session cps
+      WHERE cps.org_id = ${orgId}
+        AND cps.username IS NOT NULL
+        AND cps.mac ILIKE ${like}
+    )
+  )`;
+}
+
+/**
+ * Filters that read radpostauth (and semi-joins). Safe to use in COUNT.
+ * `deny` means the requested station is outside the caller's allow-list.
+ */
+function buildCountFilter(
   orgId: string,
   query: AuthenticatedRequest['query'],
-  opts?: { ignoreView?: boolean; allowedStationIds?: string[] | null }
-): Prisma.Sql {
-  const parts: Prisma.Sql[] = [orgCredentialMatchSql(orgId)];
+  allowedStationIds: string[] | null
+): { deny: boolean; whereSql: Prisma.Sql } {
+  const stationId = typeof query.stationId === 'string' ? query.stationId.trim() : '';
+  const station = resolveStationScope(allowedStationIds, stationId);
+  if (station.deny) return { deny: true, whereSql: Prisma.sql`FALSE` };
 
+  const parts: Prisma.Sql[] = [orgCredentialMatchSql(orgId)];
   const outcome = typeof query.outcome === 'string' ? query.outcome.trim() : '';
   const view = typeof query.view === 'string' ? query.view.trim().toLowerCase() : 'recent';
   const search = typeof query.search === 'string' ? query.search.trim() : '';
-  const stationId = typeof query.stationId === 'string' ? query.stationId.trim() : '';
   const authFrom = parseDate(query.authFrom);
   const authTo = parseDate(query.authTo);
-  const stationPart = stationAllowSql(opts?.allowedStationIds ?? null, stationId);
 
-  if (!opts?.ignoreView) {
-    if (view === 'recent') {
-      const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-      parts.push(Prisma.sql`r.authdate >= ${since}`);
-    } else if (view === 'today') {
-      parts.push(Prisma.sql`r.authdate >= ${startOfToday()}`);
-    }
+  if (view === 'recent') {
+    parts.push(Prisma.sql`r.authdate >= ${new Date(Date.now() - 24 * 60 * 60 * 1000)}`);
+  } else if (view === 'today') {
+    parts.push(Prisma.sql`r.authdate >= ${startOfToday()}`);
   }
 
   if (authFrom) parts.push(Prisma.sql`r.authdate >= ${authFrom}`);
@@ -260,25 +378,10 @@ function buildFilterSql(
 
   const outcomePart = outcome ? outcomeSql(outcome) : null;
   if (outcomePart) parts.push(outcomePart);
+  if (station.stationIds) parts.push(stationSemiJoinSql(orgId, station.stationIds));
+  if (search) parts.push(searchSemiJoinSql(orgId, search));
 
-  if (stationPart) parts.push(stationPart);
-
-  if (search) {
-    const like = `%${search}%`;
-    parts.push(Prisma.sql`(
-      r.username ILIKE ${like}
-      OR r.callingstationid ILIKE ${like}
-      OR r.calledstationid ILIKE ${like}
-      OR r.reply ILIKE ${like}
-      OR r.class ILIKE ${like}
-      OR COALESCE(st_cred.code, st_sess.code) ILIKE ${like}
-      OR COALESCE(st_cred.name, st_sess.name) ILIKE ${like}
-      OR COALESCE(st_cred."nasIdentifier", sess.nas_identifier, st_sess."nasIdentifier") ILIKE ${like}
-      OR COALESCE(cap.mac, sess.calling_station_id) ILIKE ${like}
-    )`);
-  }
-
-  return Prisma.join(parts, ' AND ');
+  return { deny: false, whereSql: Prisma.join(parts, ' AND ') };
 }
 
 /** menus.wifi.network.radius.auth-events @route /wifi/network/radius/auth-events */
@@ -382,61 +485,78 @@ export class NetworkRadiusAuthEventsController {
       const view =
         typeof req.query.view === 'string' ? req.query.view.trim().toLowerCase() : 'recent';
       const { page, limit, skip, take } = parsePagination(req.query);
-      const filterSql = buildFilterSql(orgId, req.query, { allowedStationIds });
+      const listFilter = buildCountFilter(orgId, req.query, allowedStationIds);
       const todayStart = startOfToday();
       const recentSince = new Date(Date.now() - 24 * 60 * 60 * 1000);
-      const kpiStationSql = stationAllowSql(allowedStationIds);
-      const kpiStationAnd = kpiStationSql ? Prisma.sql`AND ${kpiStationSql}` : Prisma.empty;
+      const kpiStation = resolveStationScope(allowedStationIds);
+      const kpiStationAnd =
+        !kpiStation.deny && kpiStation.stationIds
+          ? Prisma.sql`AND ${stationSemiJoinSql(orgId, kpiStation.stationIds)}`
+          : Prisma.empty;
 
-      const [rows, totalRows, acceptTodayRows, rejectTodayRows, recentRows] = await Promise.all([
-        this.prisma.$queryRaw<EventRow[]>`
-          SELECT
-            ${eventSelectSql()}
-          FROM radpostauth r
-          ${eventJoinSql(orgId)}
-          WHERE ${filterSql}
-          ORDER BY r.authdate DESC
-          OFFSET ${skip}
-          LIMIT ${take}
-        `,
-        this.prisma.$queryRaw<Array<{ count: bigint }>>`
-          SELECT COUNT(*)::bigint AS count
-          FROM radpostauth r
-          ${eventJoinSql(orgId)}
-          WHERE ${filterSql}
-        `,
-        this.prisma.$queryRaw<Array<{ count: bigint }>>`
-          SELECT COUNT(*)::bigint AS count
-          FROM radpostauth r
-          ${eventJoinSql(orgId)}
-          WHERE ${orgCredentialMatchSql(orgId)}
-            AND r.authdate >= ${todayStart}
-            AND ${outcomeSql('ACCEPT')!}
-            ${kpiStationAnd}
-        `,
-        this.prisma.$queryRaw<Array<{ count: bigint }>>`
-          SELECT COUNT(*)::bigint AS count
-          FROM radpostauth r
-          ${eventJoinSql(orgId)}
-          WHERE ${orgCredentialMatchSql(orgId)}
-            AND r.authdate >= ${todayStart}
-            AND ${outcomeSql('REJECT')!}
-            ${kpiStationAnd}
-        `,
-        this.prisma.$queryRaw<Array<{ count: bigint }>>`
-          SELECT COUNT(*)::bigint AS count
-          FROM radpostauth r
-          ${eventJoinSql(orgId)}
-          WHERE ${orgCredentialMatchSql(orgId)}
-            AND r.authdate >= ${recentSince}
-            ${kpiStationAnd}
-        `,
-      ]);
+      const queried = await this.prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT set_config('statement_timeout', ${AUTH_EVENT_STATEMENT_TIMEOUT_MS}, true)`;
 
-      const total = Number(totalRows[0]?.count ?? 0);
-      const acceptToday = Number(acceptTodayRows[0]?.count ?? 0);
-      const rejectToday = Number(rejectTodayRows[0]?.count ?? 0);
-      const recentCount = Number(recentRows[0]?.count ?? 0);
+          const kpiRows =
+            kpiStation.deny
+              ? [{ acceptToday: 0n, rejectToday: 0n, recentCount: 0n }]
+              : await tx.$queryRaw<
+                  Array<{ acceptToday: bigint; rejectToday: bigint; recentCount: bigint }>
+                >`
+                  SELECT
+                    count(*) FILTER (
+                      WHERE r.authdate >= ${todayStart}
+                        AND ${outcomeSql('ACCEPT')!}
+                    )::bigint AS "acceptToday",
+                    count(*) FILTER (
+                      WHERE r.authdate >= ${todayStart}
+                        AND ${outcomeSql('REJECT')!}
+                    )::bigint AS "rejectToday",
+                    count(*)::bigint AS "recentCount"
+                  FROM radpostauth r
+                  WHERE ${orgCredentialMatchSql(orgId)}
+                    AND r.authdate >= ${recentSince}
+                    ${kpiStationAnd}
+                `;
+
+          if (listFilter.deny) {
+            return { rows: [] as EventRow[], total: 0n, kpi: kpiRows[0] };
+          }
+
+          const totalRows = await tx.$queryRaw<Array<{ count: bigint }>>`
+            SELECT count(*)::bigint AS count
+            FROM radpostauth r
+            WHERE ${listFilter.whereSql}
+          `;
+
+          const rows = await tx.$queryRaw<EventRow[]>`
+            WITH page AS (
+              SELECT r.id
+              FROM radpostauth r
+              WHERE ${listFilter.whereSql}
+              ORDER BY r.authdate DESC
+              OFFSET ${skip}
+              LIMIT ${take}
+            )
+            SELECT
+              ${eventSelectSql()}
+            FROM page
+            JOIN radpostauth r ON r.id = page.id
+            ${eventJoinSql(orgId)}
+            ORDER BY r.authdate DESC
+          `;
+
+          return { rows, total: totalRows[0]?.count ?? 0n, kpi: kpiRows[0] };
+        },
+        { maxWait: 5_000, timeout: 20_000 }
+      );
+
+      const rows = queried.rows;
+      const total = Number(queried.total ?? 0);
+      const acceptToday = Number(queried.kpi?.acceptToday ?? 0);
+      const rejectToday = Number(queried.kpi?.rejectToday ?? 0);
+      const recentCount = Number(queried.kpi?.recentCount ?? 0);
 
       responseSuccess(res, {
         message: 'Success',
